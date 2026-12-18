@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.git/
+deliverables/
+*.zip
+*.tar
+*.tar.gz
+logs/*.jsonl
+facebook_pgdata_backup.tar.gz
+facebook-ai-image.tar
+*.pptx

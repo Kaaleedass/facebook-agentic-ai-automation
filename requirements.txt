@@ -1,0 +1,23 @@
+Flask>=3.0,<4.0
+langgraph>=1.0,<2.0
+langchain-openai>=1.0,<2.0
+openai>=2.0,<3.0
+python-dotenv>=1.0,<2.0
+tzdata>=2024.1
+requests>=2.31,<3.0
+guardrails-ai>=0.6
+guardrails-ai-detect-pii
+presidio-analyzer>=2.2
+presidio-anonymizer>=2.2
+spacy>=3.7,<4.0
+psycopg[binary,pool]>=3.2,<4.0
+pgvector>=0.3,<1.0
+fastmcp>=2.0,<3.0
+langsmith>=0.3,<1.0
+
+# Reliability, durable LangGraph checkpoints, and API protection
+langgraph-checkpoint-postgres>=2.0,<4.0
+Flask-Limiter>=3.8,<5.0
+pydantic>=2.7,<3.0
+pytest>=8.0,<9.0
+
