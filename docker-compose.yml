@@ -1,0 +1,40 @@
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    container_name: facebook-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+      POSTGRES_DB: facebook_knowledge_db
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d facebook_knowledge_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    image: facebook-langgraph-post-agent:latest
+    container_name: facebook-langgraph-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://postgres:${PGPASSWORD}@db:5432/facebook_knowledge_db
+      AUTO_PUBLISH_ENABLED: "false"
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
+      OPENAI_TRANSCRIPTION_MODEL: ${OPENAI_TRANSCRIPTION_MODEL:-whisper-1}
+    ports:
+      - "5000:5000"
+    volumes:
+      - app_logs:/app/logs
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  app_logs:

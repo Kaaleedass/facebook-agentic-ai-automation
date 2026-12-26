@@ -1,0 +1,56 @@
+#! db-deployment.yaml
+# Generated code, do not edit
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: db
+    namespace: facebook-langgraph-guardrails
+    labels:
+        com.docker.compose.project: facebook_langgraph_guardrails
+        com.docker.compose.service: db
+spec:
+    replicas: 1
+    selector:
+        matchLabels:
+            com.docker.compose.project: facebook_langgraph_guardrails
+            com.docker.compose.service: db
+    strategy:
+        type: Recreate
+    template:
+        metadata:
+            labels:
+                com.docker.compose.project: facebook_langgraph_guardrails
+                com.docker.compose.service: db
+                com.docker.compose.network.default: "true"
+        spec:
+            restartPolicy: unless-stopped
+            containers:
+                - name: facebook-postgres
+                  image: pgvector/pgvector:pg18
+                  imagePullPolicy: IfNotPresent
+                  env:
+                    - name: POSTGRES_DB
+                      value: "facebook_knowledge_db"
+                    - name: POSTGRES_PASSWORD
+                      value: "Kaalee"
+                    - name: POSTGRES_USER
+                      value: "postgres"
+                  livenessProbe:
+                    exec:
+                        command:
+                            - /bin/sh
+                            - -c
+                            - pg_isready -U postgres -d facebook_knowledge_db
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                    failureThreshold: 10
+                  ports:
+                    - name: db-5432
+                      containerPort: 5432
+                  volumeMounts:
+                    - name: var-lib-postgresql
+                      mountPath: /var/lib/postgresql
+            volumes:
+                - name: var-lib-postgresql
+                  persistentVolumeClaim:
+                    claimName: db-pgdata

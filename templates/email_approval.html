@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Facebook post approval</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; color: #18233b; background: #f3f6fc; }
+    body { margin: 0; padding: 32px 16px; }
+    main { max-width: 760px; margin: 0 auto; padding: 28px; background: #fff; border: 1px solid #dce4f4; border-radius: 18px; box-shadow: 0 14px 40px #1d3a7214; }
+    h1 { margin-top: 0; font-size: 25px; }
+    .topic { color: #526486; }
+    .draft { margin: 18px 0; padding: 18px; border-radius: 12px; background: #f7f9fd; border: 1px solid #e3e9f4; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+    .note { color: #526486; line-height: 1.5; }
+    button { border: 0; border-radius: 10px; padding: 13px 18px; background: #416cf3; color: white; font-size: 15px; font-weight: 700; cursor: pointer; }
+    .status { padding: 14px; border-radius: 10px; background: #f7f9fd; line-height: 1.5; }
+    .error { background: #fff0f0; color: #8c2525; }
+    .success { background: #eaf8ef; color: #17613a; }
+    @media (max-width: 560px) { main { padding: 20px; } }
+  </style>
+</head>
+<body>
+  <main>
+    {% if state == 'review' %}
+      <h1>Review this Facebook post</h1>
+      <p class="topic"><strong>Topic:</strong> {{ details.topic }}</p>
+      <div class="draft">{{ details.draft }}</div>
+      <p class="note">Approving publishes this exact draft to the configured Facebook Page immediately. This link expires at {{ details.expires_at }} UTC.</p>
+      <form method="post">
+        <button type="submit">Approve and publish</button>
+      </form>
+    {% elif state == 'published' %}
+      <h1>Post published</h1>
+      <p class="status success">Your approval was recorded and Facebook accepted the post. Post ID: {{ details.post_id }}</p>
+      {% if details.vector_saved is sameas true %}
+        <p class="status success">The post and its topic embedding were saved for future RAG searches.</p>
+      {% elif details.vector_saved is sameas false %}
+        <p class="status error">The Facebook post is live, but its embedding could not be saved: {{ details.vector_save_error }}</p>
+      {% else %}
+        <p class="status">Embedding save status was not reported.</p>
+      {% endif %}
+    {% elif state == 'failed' %}
+      <h1>Approval received, publishing failed</h1>
+      <p class="status error">{{ details.error }}</p>
+      <p class="note">The approval link has been used. The app operator can retry publishing from the app after resolving the error.</p>
+    {% elif state == 'expired' %}
+      <h1>Approval link expired</h1>
+      <p class="status">Ask the app operator to send a new approval email.</p>
+    {% elif state == 'stale' %}
+      <h1>Draft changed</h1>
+      <p class="status">This link no longer matches the draft that was emailed. Ask the app operator to send a fresh approval email.</p>
+    {% elif state == 'blocked' %}
+      <h1>Publishing blocked</h1>
+      <p class="status error">A safety check blocked this draft from being published.</p>
+    {% elif state == 'unavailable' %}
+      <h1>Draft unavailable</h1>
+      <p class="status">This draft is no longer waiting for email approval.</p>
+    {% else %}
+      <h1>Approval link unavailable</h1>
+      <p class="status">This link is invalid or has already been used.</p>
+    {% endif %}
+  </main>
+</body>
+</html>
