@@ -66,6 +66,7 @@ Copy-Item .env.example .env
 ```
 
 Configure `.env` before starting. Required settings include `OPENAI_API_KEY`, `FLASK_SECRET_KEY`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_HASH`), and the PostgreSQL/Facebook settings needed for those features. Set a long random Flask secret and a strong admin password. Never commit `.env`.
+The image-generation agent uses the same `OPENAI_API_KEY`. It defaults to `OPENAI_IMAGE_MODEL=gpt-image-2.6-flare` and a `1536x1024` JPEG. Set `OPENAI_IMAGE_MODEL`, `OPENAI_IMAGE_SIZE`, or `OPENAI_IMAGE_QUALITY` in `.env` if your OpenAI project uses different image settings. Each image is generated after post safety checks, shown in the dashboard and email approval page, and uploaded with the caption only after approval.
 
 For a password hash, generate one locally with:
 

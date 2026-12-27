@@ -23,6 +23,7 @@ from app_state import RUNS, RUNS_LOCK
 from monitoring.logger import log_event
 from services.evaluation import evaluate_draft
 from services.confidence_evaluator import evaluate_confidence
+from agents.image_generator_agent import generate_post_image
 
 
 class FacebookState(TypedDict, total=False):
@@ -59,6 +60,10 @@ class FacebookState(TypedDict, total=False):
     user_id: str
     session_memory: str
     persistent_memory: list
+    image_path: str
+    image_model: str
+    image_latency_ms: float
+    image_generation_status: str
 
 
 def set_agent(run_id, name, status, detail):
@@ -574,6 +579,34 @@ def route_confidence(s):
     return "stop" if s.get("publish_blocked") else "done"
 
 
+def image_generation_node(s):
+    rid = s["run_id"]
+    set_agent(rid, "image_generator", "running", "Creating a post image for approval")
+    try:
+        result = generate_post_image(
+            run_id=rid,
+            topic=s.get("sanitized_topic", ""),
+            caption=s.get("draft", ""),
+            user_id=s.get("user_id", ""),
+        )
+    except Exception as exc:
+        set_agent(
+            rid,
+            "image_generator",
+            "failed",
+            f"Image request failed ({type(exc).__name__}); check model access, API quota and settings.",
+        )
+        log_event("image_generation_failed", run_id=rid, error_type=type(exc).__name__)
+        return {
+            "image_generation_status": "failed",
+            "publish_blocked": True,
+            "blocked_reason": "A post image could not be generated. The draft was not sent for approval or publishing.",
+            "human_approval_required": False,
+            "auto_approved": False,
+        }
+    return {**result, "image_generation_status": "completed", "publish_blocked": False}
+
+
 # --------------------------------------------------
 # 9. NODE TIMING AND LOGGING
 # --------------------------------------------------
@@ -589,7 +622,8 @@ def timed_node(name, fn):
             "writer",
             "facebook_writer",
             "evaluator",
-            "confidence_evaluator"
+            "confidence_evaluator",
+            "image_generator"
         ):
             set_agent(
                 rid,
@@ -602,7 +636,7 @@ def timed_node(name, fn):
             result = fn(state)
 
             if (
-                name in ("researcher", "writer", "facebook_writer")
+                name in ("researcher", "writer", "facebook_writer", "image_generator")
                 and not result.get("publish_blocked")
             ):
                 set_agent(
@@ -658,7 +692,8 @@ def build_graph(checkpointer=None):
         ("facebook_writer", facebook_writer),
         ("draft_guard", draft_guard),
         ("evaluator", evaluator_node),
-        ("confidence_evaluator", confidence_node)
+        ("confidence_evaluator", confidence_node),
+        ("image_generator", image_generation_node)
     ]
 
     for name, fn in nodes:
@@ -735,7 +770,7 @@ def build_graph(checkpointer=None):
             "stop": END,
             "done": "confidence_evaluator",
             "revise": "facebook_writer",
-            "human_review": END
+            "human_review": "image_generator"
         }
     )
 
@@ -744,9 +779,11 @@ def build_graph(checkpointer=None):
         route_confidence,
         {
             "stop": END,
-            "done": END
+            "done": "image_generator"
         }
     )
+
+    g.add_edge("image_generator", END)
 
     return g.compile(checkpointer=checkpointer)
 

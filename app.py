@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request, session, redirect, url_for, g
+from flask import Flask, jsonify, render_template, request, session, redirect, url_for, g, send_file
 from app_state import RUNS, RUNS_LOCK
 from graph.workflow import facebook_graph
 from safety.guards import check_generated_output, detect_and_mask_pii, get_openai_client
@@ -15,6 +15,7 @@ from services.vector_store import save_published_post
 from services.persistence import init_store, audit, add_conversation, save_session_summary, get_session_summary, reserve_publish, finish_publish, get_audit_events, get_persistent_memories, set_persistent_memory
 from werkzeug.security import check_password_hash
 from functools import wraps
+from pathlib import Path
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
@@ -136,8 +137,27 @@ def _save_schedule_config(config):
     set_persistent_memory(SCHEDULE_OWNER,SCHEDULE_KEY,encoded)
     SCHEDULE_CONFIG.update(config)
 
+def _valid_generated_image_path(image_path):
+    if not image_path: return False
+    try:
+        base=(Path(app.root_path)/'data'/'generated_images').resolve()
+        candidate=Path(image_path).resolve()
+        return (base in candidate.parents and candidate.suffix.lower()=='.jpg'
+                and candidate.is_file() and 0<candidate.stat().st_size<=10*1024*1024)
+    except (OSError,ValueError): return False
+
+def _approval_content_hash(draft,image_path):
+    if not _valid_generated_image_path(image_path): raise ValueError('A completed generated image is required for approval.')
+    digest=hashlib.sha256(); digest.update(str(draft).encode('utf-8')); digest.update(b'\0')
+    with open(image_path,'rb') as image_file:
+        for chunk in iter(lambda:image_file.read(65536),b''): digest.update(chunk)
+    return digest.hexdigest()
+
 def _public_run(run):
-    return {key:value for key,value in run.items() if not key.endswith('_token_hash') and not key.endswith('_draft_hash')}
+    public={key:value for key,value in run.items() if key!='image_path' and not key.endswith('_token_hash') and not key.endswith('_draft_hash')}
+    if run.get('image_generation_status')=='completed' and _valid_generated_image_path(run.get('image_path')):
+        public['image_url']='/api/image/'+str(run.get('id',''))
+    return public
 
 def _pause_schedule_for_run(run_id,reason):
     today=datetime.now(_schedule_timezone()).date().isoformat()
@@ -151,9 +171,9 @@ def _pause_schedule_for_run(run_id,reason):
 def _start_workflow_run(topic,user_id,scheduled=False,schedule_day=None,run_id=None):
     rid=run_id or str(uuid.uuid4())
     agents={k:{'name':v,'status':'queued','detail':'Waiting'} for k,v in {
-      'input_guard':'Input Safety + Prompt Injection','rag_check':'Initial Topic Duplicate Check','researcher':'Researcher Agent','research_guard':'Research Output Guard','writer':'Writer Agent','article_guard':'Article Output Guard','facebook_writer':'Facebook Post Agent','draft_guard':'Final Draft Guard','evaluator':'Quality Evaluator','confidence_evaluator':'Confidence Evaluator'}.items()}
+      'input_guard':'Input Safety + Prompt Injection','rag_check':'Initial Topic Duplicate Check','researcher':'Researcher Agent','research_guard':'Research Output Guard','writer':'Writer Agent','article_guard':'Article Output Guard','facebook_writer':'Facebook Post Agent','draft_guard':'Final Draft Guard','evaluator':'Quality Evaluator','confidence_evaluator':'Confidence Evaluator','image_generator':'Image Generation Agent'}.items()}
     with RUNS_LOCK:
-        RUNS[rid]={'id':rid,'topic':topic,'status':'running','research':'','article':'','draft':'','publish_blocked':False,'blocked_reason':'','guardrail_status':'PENDING','moderation_flagged':False,'pii_detected':False,'pii_entities':[],'published':False,'publishing':False,'auto_approved':False,'human_approval_required':False,'email_approval_status':None,'email_approval_token_hash':None,'email_approval_used_token_hash':None,'email_approval_expires_at':None,'email_approval_draft_hash':None,'confidence_score':None,'confidence':None,'post_id':None,'duplicate':None,'error':None,'created_at':utc_now(),'updated_at':utc_now(),'agents':agents,'user_id':user_id,'scheduled':scheduled,'schedule_day':schedule_day,'metrics':{'input_tokens':0,'output_tokens':0,'total_tokens':0,'cost_usd':0.0,'api_calls':0,'api_latency_ms':0.0,'agents':[]}}
+        RUNS[rid]={'id':rid,'topic':topic,'status':'running','research':'','article':'','draft':'','image_path':None,'image_model':None,'image_latency_ms':None,'image_generation_status':'pending','publish_blocked':False,'blocked_reason':'','guardrail_status':'PENDING','moderation_flagged':False,'pii_detected':False,'pii_entities':[],'published':False,'publishing':False,'auto_approved':False,'human_approval_required':False,'email_approval_status':None,'email_approval_token_hash':None,'email_approval_used_token_hash':None,'email_approval_expires_at':None,'email_approval_draft_hash':None,'confidence_score':None,'confidence':None,'post_id':None,'duplicate':None,'error':None,'created_at':utc_now(),'updated_at':utc_now(),'agents':agents,'user_id':user_id,'scheduled':scheduled,'schedule_day':schedule_day,'metrics':{'input_tokens':0,'output_tokens':0,'total_tokens':0,'cost_usd':0.0,'api_calls':0,'api_latency_ms':0.0,'agents':[]}}
     audit(user_id,rid,'workflow_started',topic_length=len(topic),scheduled=scheduled)
     # Keep an active run alive during orderly server shutdown. Daemon workers
     # can be abandoned while the interpreter shuts down ThreadPoolExecutor,
@@ -282,7 +302,8 @@ def send_email_approval_message(approval_url, topic, draft, expires_at):
         f'Topic: {topic}\n\n'
         'Draft to be published:\n'
         f'{draft}\n\n'
-        'Review the exact draft and approve it here. Approval publishes it to Facebook immediately:\n'
+        'The approval page includes the generated image preview. Review the caption and image together.\n\n'
+        'Review the exact post and approve it here. Approval publishes it to Facebook immediately:\n'
         f'{approval_url}\n\n'
         f'This approval link expires at {expires_at} UTC.'
     )
@@ -321,13 +342,16 @@ def email_approval_details(rid, token, consume=False):
             return 'unavailable',None,409
         if run.get('publish_blocked') or run.get('pii_detected') or run.get('moderation_flagged'):
             return 'blocked',None,403
+        if run.get('image_generation_status')!='completed' or not _valid_generated_image_path(run.get('image_path')):
+            run['email_approval_status']='stale'; run['email_approval_token_hash']=None
+            return 'stale',None,409
         draft=run.get('draft') or ''
         expected_draft_hash=run.get('email_approval_draft_hash') or ''
-        if not expected_draft_hash or not secrets.compare_digest(expected_draft_hash,hashlib.sha256(draft.encode('utf-8')).hexdigest()):
+        if not expected_draft_hash or not secrets.compare_digest(expected_draft_hash,_approval_content_hash(draft,run.get('image_path'))):
             run['email_approval_status']='stale'; run['email_approval_token_hash']=None
             return 'stale',None,409
         expires_display=datetime.fromtimestamp(expires_at,timezone.utc).strftime('%Y-%m-%d %H:%M')
-        details={'topic':run.get('topic') or '', 'draft':draft, 'expires_at':expires_display}
+        details={'topic':run.get('topic') or '', 'draft':draft, 'expires_at':expires_display, 'image_url':f'/email-approval/{rid}/{token}/image'}
         if consume:
             run['email_approval_status']='approved'
             run['email_approval_used_token_hash']=stored_hash
@@ -347,6 +371,7 @@ def send_run_email_approval(rid,actor_id=None):
         run=RUNS.get(rid)
         if not run: return {'error':'Run not found'},404
         if run.get('status')!='completed' or not run.get('draft'): return {'error':'Draft is not ready'},409
+        if run.get('image_generation_status')!='completed' or not _valid_generated_image_path(run.get('image_path')): return {'error':'Generated image is not ready; the post cannot proceed.'},409
         if not run.get('human_approval_required'): return {'error':'This draft is not waiting for human review.'},409
         if run.get('publish_blocked') or run.get('pii_detected') or run.get('moderation_flagged'): return {'error':'Safety checks blocked publishing'},403
         if run.get('published') or run.get('publishing'): return {'error':'Already published or publishing'},409
@@ -358,7 +383,7 @@ def send_run_email_approval(rid,actor_id=None):
         draft=run['draft']; topic=run.get('topic') or ''
         owner_id=run.get('user_id')
         run.update(email_approval_status='sending',email_approval_token_hash=token_hash,email_approval_used_token_hash=None,
-                   email_approval_expires_at=expires_at,email_approval_draft_hash=hashlib.sha256(draft.encode('utf-8')).hexdigest(),
+                   email_approval_expires_at=expires_at,email_approval_draft_hash=_approval_content_hash(draft,run.get('image_path')),
                    email_approval_recipient=EMAIL_APPROVAL_RECIPIENT,email_approval_error=None)
     approval_url=base_url+f'/email-approval/{rid}/{token}'
     expires_display=datetime.fromtimestamp(expires_at,timezone.utc).strftime('%Y-%m-%d %H:%M')
@@ -456,16 +481,29 @@ def execute_workflow(run_id,topic,user_id):
         log_event('workflow_error',run_id=run_id,error=str(exc))
         if RUNS.get(run_id,{}).get('scheduled'): _pause_schedule_for_run(run_id,str(exc))
 
-def publish_to_facebook(text):
+def publish_to_facebook(text,image_path):
     page=os.getenv('FACEBOOK_PAGE_ID'); token=os.getenv('FACEBOOK_PAGE_ACCESS_TOKEN')
     if not page or not token: raise RuntimeError('FACEBOOK_PAGE_ID or FACEBOOK_PAGE_ACCESS_TOKEN is missing')
-    url=f"https://graph.facebook.com/{os.getenv('FACEBOOK_API_VERSION','v26.0')}/{page}/feed"
-    start=time.perf_counter(); response=requests.post(url,data={'message':text,'access_token':token},timeout=60)
-    latency=(time.perf_counter()-start)*1000
-    try: data=response.json()
-    except ValueError: data={}
-    if not response.ok or 'error' in data: raise RuntimeError(data.get('error',{}).get('message','Facebook API request failed'))
-    return str(data.get('id','')),latency
+    if not _valid_generated_image_path(image_path): raise RuntimeError('Generated image is missing or invalid')
+    api=f"https://graph.facebook.com/{os.getenv('FACEBOOK_API_VERSION','v26.0')}"
+    photo_url=f"{api}/{page}/photos"
+    started=time.perf_counter()
+    with open(image_path,'rb') as image_file:
+        photo_response=requests.post(photo_url,data={'published':'false','access_token':token},files={'source':(Path(image_path).name,image_file,'image/jpeg')},timeout=90)
+    try: photo_data=photo_response.json()
+    except ValueError: photo_data={}
+    if not photo_response.ok or 'error' in photo_data or not photo_data.get('id'):
+        raise RuntimeError(photo_data.get('error',{}).get('message','Facebook image upload failed'))
+    post_response=requests.post(f"{api}/{page}/feed",data={
+        'message':text,
+        'attached_media[0]':json.dumps({'media_fbid':str(photo_data['id'])}),
+        'access_token':token,
+    },timeout=60)
+    try: post_data=post_response.json()
+    except ValueError: post_data={}
+    if not post_response.ok or 'error' in post_data or not post_data.get('id'):
+        raise RuntimeError(post_data.get('error',{}).get('message','Facebook post publishing failed after image upload'))
+    return str(post_data['id']),(time.perf_counter()-started)*1000
 
 
 def auto_publish_completed_run(rid, user_id):
@@ -476,10 +514,12 @@ def auto_publish_completed_run(rid, user_id):
             return
         if run.get('publish_blocked') or run.get('pii_detected') or run.get('moderation_flagged'):
             return
+        if run.get('image_generation_status')!='completed' or not _valid_generated_image_path(run.get('image_path')):
+            return
         if run.get('published') or run.get('publishing'):
             return
-        run['publishing']=True; draft=run['draft']; topic=run.get('topic') or run.get('sanitized_topic') or ''
-        idem_key=f"{rid}:{hashlib.sha256(draft.encode('utf-8')).hexdigest()}"
+        run['publishing']=True; draft=run['draft']; image_path=run['image_path']; topic=run.get('topic') or run.get('sanitized_topic') or ''
+        idem_key=f"{rid}:{_approval_content_hash(draft,image_path)}"
         if not reserve_publish(idem_key,user_id,rid):
             run['publishing']=False; run['publish_error']='Publish operation already reserved; reconcile history.'; return
     audit(user_id,rid,'auto_approval_granted',confidence_score=run.get('confidence_score'))
@@ -489,7 +529,7 @@ def auto_publish_completed_run(rid, user_id):
         final=check_generated_output(draft)
         if final['moderation_flagged'] or final['pii_detected']:
             raise RuntimeError('Final moderation/PII check blocked automatic publishing')
-        post_id,latency=publish_to_facebook(draft)
+        post_id,latency=publish_to_facebook(draft,image_path)
         finish_publish(idem_key,post_id,'published')
         save_error=None
         try: save_published_post(post_id,draft,topic=topic,run_id=rid)
@@ -594,6 +634,35 @@ def start_run():
     if len(topic)>2000: return jsonify(error='Prompt must be 2,000 characters or fewer.'),400
     rid=_start_workflow_run(topic,session['user_id'])
     return jsonify(run_id=rid),202
+@app.get('/api/image/<rid>')
+@login_required
+def run_image(rid):
+    with RUNS_LOCK:
+        run=RUNS.get(rid)
+        if not run or (run.get('user_id')!=session['user_id'] and session.get('role')!='admin'):
+            return jsonify(error='Run not found'),404
+        image_path=run.get('image_path')
+        ready=run.get('image_generation_status')=='completed' and _valid_generated_image_path(image_path)
+    if not ready: return jsonify(error='Generated image is not available.'),404
+    response=send_file(image_path,mimetype='image/jpeg',conditional=True,max_age=0)
+    response.headers['Cache-Control']='private, no-store'
+    return response
+
+@app.get('/email-approval/<rid>/<token>/image')
+@limiter.limit('30 per hour')
+def email_approval_image(rid,token):
+    state,_,status=email_approval_details(rid,token)
+    if state!='review': return jsonify(error='Approval image is not available.'),status
+    with RUNS_LOCK:
+        run=RUNS.get(rid)
+        image_path=run.get('image_path') if run else None
+        ready=bool(run and run.get('image_generation_status')=='completed' and _valid_generated_image_path(image_path))
+    if not ready: return jsonify(error='Approval image is not available.'),404
+    response=send_file(image_path,mimetype='image/jpeg',conditional=True,max_age=0)
+    response.headers['Cache-Control']='no-store'
+    response.headers['Referrer-Policy']='no-referrer'
+    return response
+
 @app.get('/api/status/<rid>')
 @login_required
 def status(rid):
@@ -602,20 +671,21 @@ def status(rid):
         run=RUNS[rid]
         if run.get('email_approval_status')=='pending' and run.get('email_approval_expires_at') and time.time()>=run['email_approval_expires_at']:
             run['email_approval_status']='expired'
-        public_run={key:value for key,value in run.items() if not key.endswith('_token_hash') and not key.endswith('_draft_hash')}
+        public_run=_public_run(run)
         return jsonify(public_run)
 def publish_completed_run(rid,user_id,allow_admin=False,approval_source='direct'):
     with RUNS_LOCK:
         run=RUNS.get(rid)
         if not run or (run.get('user_id')!=user_id and not allow_admin): return {'error':'Run not found'},404
         if run.get('status')!='completed' or not run.get('draft'): return {'error':'Draft is not ready'},409
+        if run.get('image_generation_status')!='completed' or not _valid_generated_image_path(run.get('image_path')): return {'error':'Generated image is not ready; the post cannot proceed.'},409
         if run.get('publish_blocked') or run.get('pii_detected') or run.get('moderation_flagged'): return {'error':'Safety checks blocked publishing'},403
         if run.get('published') or run.get('publishing'): return {'error':'Already published or publishing'},409
         auto_route=bool(run.get('auto_approved'))
         scheduled_run=bool(run.get('scheduled'))
-        draft=run['draft']; topic=run.get('topic') or run.get('sanitized_topic') or ''
+        draft=run['draft']; image_path=run['image_path']; topic=run.get('topic') or run.get('sanitized_topic') or ''
         run['publishing']=True
-        idem_key=f"{rid}:{hashlib.sha256(draft.encode('utf-8')).hexdigest()}"
+        idem_key=f"{rid}:{_approval_content_hash(draft,image_path)}"
         if not reserve_publish(idem_key,user_id,rid):
             run['publishing']=False
             return {'error':'This publish operation was already reserved; check audit/history before retrying.'},409
@@ -628,7 +698,7 @@ def publish_completed_run(rid,user_id,allow_admin=False,approval_source='direct'
         if detect_prompt_injection(draft)['flagged']: raise RuntimeError('Prompt injection pattern found in final draft')
         final=check_generated_output(draft)
         if final['moderation_flagged'] or final['pii_detected']: raise RuntimeError('Final moderation/PII check blocked publishing')
-        post_id,latency=publish_to_facebook(draft)
+        post_id,latency=publish_to_facebook(draft,image_path)
         finish_publish(idem_key,post_id,'published')
         save_error=None
         try: save_published_post(post_id,draft,topic=topic,run_id=rid)

@@ -25,7 +25,8 @@
       <h1>Review this Facebook post</h1>
       <p class="topic"><strong>Topic:</strong> {{ details.topic }}</p>
       <div class="draft">{{ details.draft }}</div>
-      <p class="note">Approving publishes this exact draft to the configured Facebook Page immediately. This link expires at {{ details.expires_at }} UTC.</p>
+      <img src="{{ details.image_url }}" alt="Generated Facebook post image preview" style="display:block;width:100%;max-height:560px;object-fit:contain;margin:16px 0;border:1px solid #dce4f4;border-radius:12px;background:#f7f9fd">
+      <p class="note">Approving publishes this exact caption and image to the configured Facebook Page immediately. This link expires at {{ details.expires_at }} UTC.</p>
       <form method="post">
         <button type="submit">Approve and publish</button>
       </form>
