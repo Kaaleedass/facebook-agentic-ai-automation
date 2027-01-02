@@ -1,0 +1,8 @@
+#! 0-facebook-langgraph-guardrails-namespace.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: Namespace
+metadata:
+    name: facebook-langgraph-guardrails
+    labels:
+        com.docker.compose.project: facebook_langgraph_guardrails
