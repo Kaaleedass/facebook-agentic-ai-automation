@@ -60,6 +60,17 @@ def generate_post_image(run_id: str, topic: str, caption: str, user_id: str) -> 
         temp_path.unlink(missing_ok=True)
 
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    # Image APIs generally bill by model/size/quality rather than text tokens.
+    # Keep this as a separately configurable estimate, not fabricated token usage.
+    image_cost=float(os.getenv("OPENAI_IMAGE_USD_PER_IMAGE", "0"))
+    image_usage=getattr(response,"usage",None)
+    image_input_tokens=int(getattr(image_usage,"input_tokens",0) or 0) if image_usage else 0
+    image_output_tokens=int(getattr(image_usage,"output_tokens",0) or 0) if image_usage else 0
+    try:
+        from services.persistence import record_api_usage
+        record_api_usage(run_id,user_id,"openai","image_generation",model,image_input_tokens,image_output_tokens,1,"images",image_cost,(latency_ms/1000))
+    except Exception:
+        pass
     log_event(
         "image_generated",
         run_id=run_id,

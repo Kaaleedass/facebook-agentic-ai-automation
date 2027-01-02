@@ -200,3 +200,28 @@ python -m compileall -q .
 ## Complete landscape workflow
 
 See [`docs/FLOWCHART.md`](docs/FLOWCHART.md) for the single end-to-end landscape Mermaid flowchart, including confidence routing, automatic publishing, human review, and final publishing safeguards.
+
+
+## Meta Ads approval option (paused creation)
+
+The email approval page now offers two routes:
+
+- **Normal Facebook Page Post** keeps the existing `publish_to_facebook` path.
+- **Facebook Ads** creates a Page-engagement Campaign, Ad Set, Ad Creative and Ad through the Meta Marketing API. All delivery objects are created with `PAUSED` status. Selecting this option does not publish a normal Page post.
+
+Add these values to the existing local `.env` file (never commit real tokens):
+
+```dotenv
+META_AD_ACCOUNT_ID=1817217349275406
+FACEBOOK_PAGE_ID=170732189747551
+META_ACCESS_TOKEN=your_meta_access_token
+```
+
+`META_ACCESS_TOKEN` must be authorized for the selected Ad Account with `ads_management` and must have access to the selected Facebook Page. The configured Page ID must be the Page you want shown in the ad. The campaign objective is Engagement (`OUTCOME_ENGAGEMENT`) with Post Engagement optimization. Audience defaults to India, ages 18–65, and Facebook Feed/Stories/Reels placements; the approval form allows country and age-range changes.
+
+The approval form asks for daily budget (INR), duration (days), country and age range. Budget is sent to Meta in paise. Campaign, Ad Set and Ad are created as `PAUSED`; they are not activated automatically. The Ad Set end time is calculated from the creation timestamp, so if you wait a long time before manually activating the ad, the planned end date does not move.
+
+Meta may reject creation if the token, app access level, Page/Ad Account permissions, billing setup, objective/targeting or account policy state is not eligible. A partial failure can leave one or more objects in Meta; those objects are created paused. Check Ads Manager before retrying.
+
+
+Meta Ads token note: the integration first reads `META_ACCESS_TOKEN`. If it is not set, it can fall back to the existing `FACEBOOK_PAGE_ACCESS_TOKEN`. The selected token must still have Meta Marketing API `ads_management` permission and access to the configured Ad Account and Facebook Page. A token that only supports normal Page posting may not be authorized to create ads.

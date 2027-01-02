@@ -16,8 +16,7 @@ services:
       retries: 10
 
   app:
-    build: .
-    image: facebook-langgraph-post-agent:latest
+    image: facebook-langgraph-guardrails:latest
     container_name: facebook-langgraph-app
     restart: unless-stopped
     env_file:

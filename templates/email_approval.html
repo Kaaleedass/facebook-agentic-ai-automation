@@ -12,10 +12,16 @@
     .topic { color: #526486; }
     .draft { margin: 18px 0; padding: 18px; border-radius: 12px; background: #f7f9fd; border: 1px solid #e3e9f4; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
     .note { color: #526486; line-height: 1.5; }
+    .choice { display:block; padding:14px; margin:12px 0; border:1px solid #dce4f4; border-radius:12px; cursor:pointer; }
+    .choice input { margin-right:8px; }
+    .fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin:14px 0; }
+    label.field { display:flex; flex-direction:column; gap:6px; color:#263653; font-weight:600; }
+    input, select { padding:11px; border:1px solid #cbd5e5; border-radius:8px; font:inherit; }
     button { border: 0; border-radius: 10px; padding: 13px 18px; background: #416cf3; color: white; font-size: 15px; font-weight: 700; cursor: pointer; }
-    .status { padding: 14px; border-radius: 10px; background: #f7f9fd; line-height: 1.5; }
+    .status { padding: 14px; border-radius: 10px; background: #f7f9fd; line-height: 1.5; overflow-wrap:anywhere; }
     .error { background: #fff0f0; color: #8c2525; }
     .success { background: #eaf8ef; color: #17613a; }
+    .hidden { display:none; }
     @media (max-width: 560px) { main { padding: 20px; } }
   </style>
 </head>
@@ -26,39 +32,65 @@
       <p class="topic"><strong>Topic:</strong> {{ details.topic }}</p>
       <div class="draft">{{ details.draft }}</div>
       <img src="{{ details.image_url }}" alt="Generated Facebook post image preview" style="display:block;width:100%;max-height:560px;object-fit:contain;margin:16px 0;border:1px solid #dce4f4;border-radius:12px;background:#f7f9fd">
-      <p class="note">Approving publishes this exact caption and image to the configured Facebook Page immediately. This link expires at {{ details.expires_at }} UTC.</p>
-      <form method="post">
-        <button type="submit">Approve and publish</button>
+      {% if details.error %}<p class="status error">{{ details.error }}</p>{% endif %}
+      {% if details.ads_unavailable %}<p class="status error"><strong>Facebook Ads access is not enabled yet.</strong><br>We are working to enable this feature soon. Please try again later.<br>This draft can still be published as a normal Facebook Page Post after your approval below.</p>{% endif %}
+      <p class="note">Choose how to handle this approved content. Normal Post uses the existing Facebook Page publishing flow. Facebook Ads creates paused advertising objects only. This link expires at {{ details.expires_at }} UTC.</p>
+      <form method="post" id="approval-form">
+        <label class="choice"><input type="radio" name="destination" value="normal" checked> <strong>Normal Facebook Page Post</strong><br><span class="note">Publish using the existing workflow.</span></label>
+        {% if not details.ads_unavailable %}<label class="choice"><input type="radio" name="destination" value="ads"> <strong>Facebook Ads (currently unavailable)</strong><br><span class="note">Ads access is not enabled yet.</span></label>{% endif %}
+        {% if not details.ads_unavailable %}<section id="ads-fields" class="hidden" aria-live="polite">
+          <h2>Ad campaign settings</h2>
+          <div class="fields">
+            <label class="field">Daily budget (INR)<input type="number" name="daily_budget_inr" min="1" step="1" value="100"></label>
+            <label class="field">Duration (days)<input type="number" name="duration_days" min="1" max="365" step="1" value="7"></label>
+            <label class="field">Country<select name="country"><option value="IN" selected>India</option><option value="US">United States</option><option value="GB">United Kingdom</option><option value="AE">United Arab Emirates</option></select></label>
+            <label class="field">Minimum age<input type="number" name="age_min" min="18" max="65" value="18"></label>
+            <label class="field">Maximum age<input type="number" name="age_max" min="18" max="65" value="65"></label>
+          </div>
+          <p class="note">Objective: Engagement. Optimization: Post engagement. Facebook Feed, Stories and Reels placements. The ad set end date is calculated from campaign creation time.</p>
+          <p class="note"><strong>Safety:</strong> Campaign, Ad Set and Ad are created with status PAUSED. No ad delivery or spend starts until you activate them in Meta Ads Manager.</p>
+        </section>{% endif %}
+        <button type="submit" id="approve-button">{% if details.ads_unavailable %}Approve and publish normal Facebook Page Post{% else %}Approve and publish normal post{% endif %}</button>
       </form>
+      {% if not details.ads_unavailable %}<script>
+        const radios = document.querySelectorAll('input[name="destination"]');
+        const fields = document.getElementById('ads-fields');
+        const button = document.getElementById('approve-button');
+        function syncMode() {
+          const ads = document.querySelector('input[name="destination"]:checked').value === 'ads';
+          fields.classList.toggle('hidden', !ads);
+          button.textContent = ads ? 'Approve and create PAUSED ad' : 'Approve and publish normal post';
+        }
+        radios.forEach(r => r.addEventListener('change', syncMode));
+        syncMode();
+      </script>{% endif %}
     {% elif state == 'published' %}
       <h1>Post published</h1>
       <p class="status success">Your approval was recorded and Facebook accepted the post. Post ID: {{ details.post_id }}</p>
-      {% if details.vector_saved is sameas true %}
-        <p class="status success">The post and its topic embedding were saved for future RAG searches.</p>
-      {% elif details.vector_saved is sameas false %}
-        <p class="status error">The Facebook post is live, but its embedding could not be saved: {{ details.vector_save_error }}</p>
-      {% else %}
-        <p class="status">Embedding save status was not reported.</p>
-      {% endif %}
-    {% elif state == 'failed' %}
-      <h1>Approval received, publishing failed</h1>
+      {% if details.vector_saved is sameas true %}<p class="status success">The post and its topic embedding were saved for future RAG searches.</p>{% elif details.vector_saved is sameas false %}<p class="status error">The Facebook post is live, but its embedding could not be saved: {{ details.vector_save_error }}</p>{% endif %}
+    {% elif state == 'ads_created' %}
+      <h1>Paused Facebook ad created</h1>
+      <p class="status success">Meta accepted the campaign objects. All objects were created with PAUSED status. Nothing is running yet.</p>
+      <div class="status"><strong>Campaign ID:</strong> {{ details.campaign_id }}<br><strong>Ad Set ID:</strong> {{ details.adset_id }}<br><strong>Ad Creative ID:</strong> {{ details.creative_id }}<br><strong>Ad ID:</strong> {{ details.ad_id }}<br><strong>Daily budget:</strong> ₹{{ details.daily_budget_inr }}<br><strong>Duration:</strong> {{ details.duration_days }} days<br><strong>Planned end (UTC):</strong> {{ details.scheduled_end_time_utc }}</div>
+      <p class="note">When you are ready, review and activate it in Meta Ads Manager. The configured end date is measured from creation time, not activation time.</p>
+    {% elif state == 'ads_failed' %}
+      <h1>Ad creation did not complete</h1>
       <p class="status error">{{ details.error }}</p>
+      {% if details.partial %}<p class="status">Some Meta objects may have been created, but they remain PAUSED. Check Meta Ads Manager before retrying. Details: {{ details.partial }}</p>{% endif %}
+      <p class="note">No automatic activation was attempted. Check the Meta token permissions and Ad Account configuration.</p>
+    {% elif state == 'failed' %}
+      <h1>Approval received, publishing failed</h1><p class="status error">{{ details.error }}</p>
       <p class="note">The approval link has been used. The app operator can retry publishing from the app after resolving the error.</p>
     {% elif state == 'expired' %}
-      <h1>Approval link expired</h1>
-      <p class="status">Ask the app operator to send a new approval email.</p>
+      <h1>Approval link expired</h1><p class="status">Ask the app operator to send a new approval email.</p>
     {% elif state == 'stale' %}
-      <h1>Draft changed</h1>
-      <p class="status">This link no longer matches the draft that was emailed. Ask the app operator to send a fresh approval email.</p>
+      <h1>Draft changed</h1><p class="status">This link no longer matches the draft that was emailed. Ask the app operator to send a fresh approval email.</p>
     {% elif state == 'blocked' %}
-      <h1>Publishing blocked</h1>
-      <p class="status error">A safety check blocked this draft from being published.</p>
+      <h1>Publishing blocked</h1><p class="status error">A safety check blocked this draft from being published.</p>
     {% elif state == 'unavailable' %}
-      <h1>Draft unavailable</h1>
-      <p class="status">This draft is no longer waiting for email approval.</p>
+      <h1>Draft unavailable</h1><p class="status">This draft is no longer waiting for email approval.</p>
     {% else %}
-      <h1>Approval link unavailable</h1>
-      <p class="status">This link is invalid or has already been used.</p>
+      <h1>Approval link unavailable</h1><p class="status">This link is invalid or has already been used.</p>
     {% endif %}
   </main>
 </body>

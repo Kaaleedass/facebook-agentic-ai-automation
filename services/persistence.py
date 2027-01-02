@@ -51,6 +51,17 @@ def init_store():
         )
         """,
         """
+        CREATE TABLE IF NOT EXISTS api_usage_events (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            run_id TEXT, user_id TEXT, provider TEXT NOT NULL, model TEXT,
+            operation TEXT NOT NULL, input_tokens BIGINT NOT NULL DEFAULT 0,
+            output_tokens BIGINT NOT NULL DEFAULT 0, total_tokens BIGINT NOT NULL DEFAULT 0,
+            billing_units NUMERIC(18,6) NOT NULL DEFAULT 0, billing_unit TEXT,
+            cost_usd NUMERIC(18,10) NOT NULL DEFAULT 0, cost_inr NUMERIC(18,6) NOT NULL DEFAULT 0,
+            latency_seconds NUMERIC(18,6), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS publish_idempotency (
             key TEXT PRIMARY KEY,
             user_id TEXT,
@@ -212,3 +223,36 @@ def get_audit_events(limit=100):
             """,
             (limit,)
         ).fetchall()
+
+
+def record_api_usage(run_id, user_id, provider, operation, model=None, input_tokens=0, output_tokens=0, billing_units=0, billing_unit=None, cost_usd=0.0, latency_seconds=None):
+    """Append one provider usage event; never overwrite historical monthly spend."""
+    from decimal import Decimal
+    import os
+    init_store()
+    fx = Decimal(os.getenv("USD_TO_INR", "86.0"))
+    usd = Decimal(str(cost_usd or 0))
+    inr = usd * fx
+    with get_pool().connection() as conn:
+        conn.execute(
+            """INSERT INTO api_usage_events
+            (run_id,user_id,provider,model,operation,input_tokens,output_tokens,total_tokens,billing_units,billing_unit,cost_usd,cost_inr,latency_seconds)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (run_id,user_id,provider,model,operation,int(input_tokens or 0),int(output_tokens or 0),
+             int(input_tokens or 0)+int(output_tokens or 0),billing_units,billing_unit,usd,inr,latency_seconds))
+
+def get_monthly_usage(user_id=None):
+    init_store()
+    sql = """SELECT date_trunc('month',created_at) AS month,
+        SUM(input_tokens) AS input_tokens,SUM(output_tokens) AS output_tokens,
+        SUM(total_tokens) AS total_tokens,SUM(cost_usd) AS cost_usd,SUM(cost_inr) AS cost_inr,
+        SUM(CASE WHEN operation='whisper_transcription' THEN billing_units ELSE 0 END) AS audio_minutes,
+        SUM(CASE WHEN operation='image_generation' THEN billing_units ELSE 0 END) AS images,
+        COUNT(*) AS api_calls FROM api_usage_events"""
+    params=()
+    if user_id is not None:
+        sql += " WHERE user_id=%s"; params=(user_id,)
+    sql += " GROUP BY 1 ORDER BY 1 DESC LIMIT 24"
+    with get_pool().connection() as conn:
+        rows=conn.execute(sql,params).fetchall()
+    return [{k:(v.isoformat() if hasattr(v,'isoformat') else float(v) if hasattr(v,'as_tuple') else v) for k,v in row.items()} for row in rows]

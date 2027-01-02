@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 import requests
+import re
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request, session, redirect, url_for, g, send_file
 from app_state import RUNS, RUNS_LOCK
@@ -12,7 +13,8 @@ from safety.injection import detect_prompt_injection
 from safety.injection import detect_prompt_injection
 from monitoring.logger import log_event
 from services.vector_store import save_published_post
-from services.persistence import init_store, audit, add_conversation, save_session_summary, get_session_summary, reserve_publish, finish_publish, get_audit_events, get_persistent_memories, set_persistent_memory
+from services.meta_ads import create_paused_page_engagement_ad, MetaAdsError
+from services.persistence import init_store, audit, add_conversation, save_session_summary, get_session_summary, reserve_publish, finish_publish, get_audit_events, get_persistent_memories, set_persistent_memory, record_api_usage, get_monthly_usage
 from werkzeug.security import check_password_hash
 from functools import wraps
 from pathlib import Path
@@ -303,7 +305,8 @@ def send_email_approval_message(approval_url, topic, draft, expires_at):
         'Draft to be published:\n'
         f'{draft}\n\n'
         'The approval page includes the generated image preview. Review the caption and image together.\n\n'
-        'Review the exact post and approve it here. Approval publishes it to Facebook immediately:\n'
+        'Choose Normal Facebook Page Post to use the existing publishing flow, or Facebook Ads to create a paused campaign.\n'
+        'Review and choose your route here:\n'
         f'{approval_url}\n\n'
         f'This approval link expires at {expires_at} UTC.'
     )
@@ -327,6 +330,10 @@ def email_approval_details(rid, token, consume=False):
         used_hash=run.get('email_approval_used_token_hash') or ''
         if run.get('email_approval_status')=='published' and used_hash and secrets.compare_digest(used_hash,supplied_hash):
             return 'published',{'post_id':run.get('post_id'),'vector_saved':run.get('vector_saved'),'vector_save_error':run.get('vector_save_error')},200
+        if run.get('email_approval_status')=='ads_created' and used_hash and secrets.compare_digest(used_hash,supplied_hash):
+            return 'ads_created',run.get('ads_result') or {},200
+        if run.get('email_approval_status')=='ads_failed' and used_hash and secrets.compare_digest(used_hash,supplied_hash):
+            return 'ads_failed',run.get('ads_error_details') or {'error':'Meta Ads creation failed.'},502
         if run.get('email_approval_status')=='approved_publish_failed' and used_hash and secrets.compare_digest(used_hash,supplied_hash):
             return 'failed',{'error':run.get('email_approval_error') or 'Facebook publishing failed.'},502
         stored_hash=run.get('email_approval_token_hash') or ''
@@ -549,10 +556,15 @@ def auto_publish_completed_run(rid, user_id):
 
 @app.get('/')
 @login_required
-def home(): return render_template('index.html')
+def home(): return render_template('index.html', usd_to_inr=float(os.getenv('USD_TO_INR','86.0')))
 @app.get('/api/health')
 def health():
     return jsonify(openai_configured=bool(os.getenv('OPENAI_API_KEY')),facebook_configured=bool(os.getenv('FACEBOOK_PAGE_ID') and os.getenv('FACEBOOK_PAGE_ACCESS_TOKEN')),langsmith_configured=bool(os.getenv('LANGSMITH_API_KEY')),rag_enabled=os.getenv('RAG_ENABLED','true').lower()=='true',database_configured=bool(os.getenv('DATABASE_URL') or os.getenv('PGHOST')))
+
+@app.get('/api/usage/monthly')
+@login_required
+def monthly_usage():
+    return jsonify(months=get_monthly_usage(session['user_id']))
 
 @app.get('/api/schedule')
 @role_required('admin')
@@ -612,6 +624,8 @@ def transcribe_audio():
     mime_type=audio.mimetype if audio.mimetype.startswith('audio/') else 'audio/webm' if extension=='.webm' else 'application/octet-stream'
     filename='voice-topic'+extension
     model=os.getenv('OPENAI_TRANSCRIPTION_MODEL','whisper-1').strip() or 'whisper-1'
+    started=time.perf_counter()
+    duration_seconds=max(0.0,float(request.form.get('duration_seconds') or 0))
     try:
         transcription=get_openai_client().audio.transcriptions.create(
             model=model,
@@ -620,7 +634,11 @@ def transcribe_audio():
         transcript=(transcription.text or '').strip()
         if not transcript:
             return jsonify(error='No speech was recognized. Please try again.'),422
-        return jsonify(text=transcript,model=model)
+        latency=time.perf_counter()-started
+        minutes=duration_seconds/60.0
+        rate=float(os.getenv('WHISPER_USD_PER_MINUTE','0.006'))
+        record_api_usage(None,session['user_id'],'openai','whisper_transcription',model,0,0,minutes,'audio_minutes',minutes*rate,latency)
+        return jsonify(text=transcript,model=model,latency_seconds=round(latency,3),audio_minutes=round(minutes,4))
     except Exception as exc:
         log_event('audio_transcription_failed',model=model,error_type=type(exc).__name__)
         return jsonify(error='OpenAI could not transcribe this recording. Check the API key and try again.'),502
@@ -634,6 +652,31 @@ def start_run():
     if len(topic)>2000: return jsonify(error='Prompt must be 2,000 characters or fewer.'),400
     rid=_start_workflow_run(topic,session['user_id'])
     return jsonify(run_id=rid),202
+@app.post('/api/retry/<rid>')
+@login_required
+def retry_blocked_run(rid):
+    with RUNS_LOCK:
+        old=RUNS.get(rid)
+        if not old or (old.get('user_id')!=session['user_id'] and session.get('role')!='admin'):
+            return jsonify(error='Run not found'),404
+        if old.get('status') not in ('blocked','failed'):
+            return jsonify(error='Only blocked or failed workflows can be retried.'),409
+        if old.get('retry_count',0)>=1:
+            return jsonify(error='The one allowed retry has already been used.'),409
+        topic=old.get('topic') or old.get('sanitized_topic') or ''
+        owner=old.get('user_id')
+        old['retry_count']=1
+    body=request.get_json(silent=True) or {}
+    topic=str(body.get('topic') or topic).strip()
+    if not topic or len(topic)>2000:
+        return jsonify(error='Retry topic must contain 1 to 2,000 characters.'),400
+    new_id=_start_workflow_run(topic,owner)
+    with RUNS_LOCK:
+        RUNS[new_id]['retry_of']=rid
+        RUNS[new_id]['retry_count']=1
+    audit(owner,new_id,'blocked_workflow_retried',retry_of=rid)
+    return jsonify(run_id=new_id,retry_count=1),202
+
 @app.get('/api/image/<rid>')
 @login_required
 def run_image(rid):
@@ -754,11 +797,53 @@ def email_approval_review(rid,token):
 @app.post('/email-approval/<rid>/<token>')
 @limiter.limit('10 per hour')
 def email_approval_action(rid,token):
+    destination=(request.form.get('destination') or 'normal').strip().lower()
+    if destination not in ('normal','ads'):
+        return render_template('email_approval.html',state='invalid',details={},recipient=EMAIL_APPROVAL_RECIPIENT),400
+
+    # Ads are temporarily unavailable while the Meta app is not enabled for Ads.
+    # Keep the approval token untouched and require a second, explicit approval
+    # for the existing Normal Facebook Page Post flow. Never create ad objects here.
+    if destination == 'ads':
+        review_state, review_details, review_status = email_approval_details(rid, token, consume=False)
+        if review_state != 'review':
+            return render_template('email_approval.html', state=review_state, details=review_details or {}, recipient=EMAIL_APPROVAL_RECIPIENT), review_status
+        review_details['ads_unavailable'] = True
+        return render_template('email_approval.html', state='review', details=review_details, recipient=EMAIL_APPROVAL_RECIPIENT), 200
+
+    ads_inputs={}
+    if destination=='ads':
+        try:
+            budget=float(request.form.get('daily_budget_inr',''))
+            duration=int(request.form.get('duration_days',''))
+            age_min=int(request.form.get('age_min','18'))
+            age_max=int(request.form.get('age_max','65'))
+            country=(request.form.get('country') or 'IN').strip().upper()
+            if budget < 1 or budget > 10000000: raise ValueError('Daily budget must be between ₹1 and ₹10,000,000.')
+            if not 1 <= duration <= 365: raise ValueError('Duration must be between 1 and 365 days.')
+            if not 18 <= age_min <= age_max <= 65: raise ValueError('Age range must be between 18 and 65.')
+            if len(country)!=2 or not country.isalpha(): raise ValueError('Select a valid country.')
+            ads_inputs={'daily_budget_inr':budget,'duration_days':duration,'age_min':age_min,'age_max':age_max,'country':country}
+        except (TypeError,ValueError) as exc:
+            review_state, review_details, _ = email_approval_details(rid, token, consume=False)
+            if review_state != 'review':
+                return render_template('email_approval.html',state=review_state,details=review_details or {},recipient=EMAIL_APPROVAL_RECIPIENT),400
+            review_details['error'] = str(exc)
+            return render_template('email_approval.html',state='review',details=review_details,recipient=EMAIL_APPROVAL_RECIPIENT),400
+
     state,details,status=email_approval_details(rid,token,consume=True)
-    if state!='review': return render_template('email_approval.html',state=state,details=details or {},recipient=EMAIL_APPROVAL_RECIPIENT),status
+    if state!='review':
+        return render_template('email_approval.html',state=state,details=details or {},recipient=EMAIL_APPROVAL_RECIPIENT),status
+
     with RUNS_LOCK:
         run=RUNS.get(rid)
         user_id=run.get('user_id') if run else None
+        image_path=run.get('image_path') if run else None
+        draft=run.get('draft') if run else ''
+        if run:
+            run['approval_destination']=destination
+
+    # Keep the existing normal Facebook Page publishing path unchanged.
     result,status=publish_completed_run(rid,user_id,approval_source='email')
     if status==200:
         state='published'
@@ -771,6 +856,7 @@ def email_approval_action(rid,token):
             if current and current.get('email_approval_status')=='approved':
                 current['email_approval_status']='approved_publish_failed'; current['email_approval_error']=details['error']
     return render_template('email_approval.html',state=state,details=details,recipient=EMAIL_APPROVAL_RECIPIENT),status
+
 @app.get('/api/history')
 @login_required
 def history():
